@@ -225,3 +225,59 @@ describe('contentSha256', () => {
     expect(await contentHashOf([...entries].reverse())).toBe(expected);
   });
 });
+
+describe('loadSnapshot reading a stream', () => {
+  const entries = [base, { ...base, id: 'e2', name: 'Ünïcode Ltd 😀' }, { ...base, id: 'e3' }];
+
+  /** A ReadableStream of the UTF-8 bytes cut every `size` bytes, so multi-byte characters straddle chunks. */
+  function streamOf(text: string, size: number): ReadableStream<Uint8Array> {
+    const bytes = new TextEncoder().encode(text);
+    let at = 0;
+    return new ReadableStream({
+      pull(c) {
+        if (at >= bytes.length) return c.close();
+        c.enqueue(bytes.slice(at, (at += size)));
+      },
+    });
+  }
+
+  test('a ReadableStream or async iterable gives the same snapshot as the whole file', async () => {
+    const doc = cslDocument(entries);
+    const whole = await loadSnapshot(doc);
+    for (const size of [1, 7, 64, 1 << 16]) {
+      expect(await loadSnapshot(streamOf(doc, size)), String(size)).toEqual(whole);
+    }
+    async function* gen() {
+      const b = new TextEncoder().encode(doc);
+      for (let i = 0; i < b.length; i += 5) yield b.subarray(i, i + 5);
+    }
+    expect(await loadSnapshot(gen())).toEqual(whole);
+  });
+
+  test('onEntry gets each checked raw entry and its key, in order, before the next is read', async () => {
+    const seen: [unknown, string][] = [];
+    await loadSnapshot(cslDocument(entries), { onEntry: (e, k) => void seen.push([e, k]) });
+    expect(seen.map(([, k]) => k)).toEqual(['Entity List|e1', 'Entity List|e2', 'Entity List|e3']);
+    expect(seen[1]![0]).toEqual(JSON.parse(cslDocument(entries)).results[1]);
+  });
+
+  test('a failing onEntry fails the load', async () => {
+    const err = await loadSnapshot(cslDocument(entries), {
+      onEntry: async () => {
+        throw new Error('sink full');
+      },
+    }).catch((e) => e);
+    expect(err.message).toBe('sink full');
+  });
+
+  test('an entry padded with a million blank addresses loads, its blank rows dropped from it and its fingerprint', async () => {
+    const blank = '{"address":"","city":"","state":"","postal_code":"","country":""}';
+    const padded = `{"id":"pad","name":"","source":"Entity List","addresses":[${Array(1_000_000).fill(blank).join(',')}],"programs":null}`;
+    const doc = cslDocument([base]).replace('"results":[', `"results":[${padded},`).replace('"total":1', '"total":2');
+    const s = await loadSnapshot(doc);
+    expect(s.identity.entryCount).toBe(2);
+    const dropped = { id: 'pad', name: '', source: 'Entity List', addresses: [], programs: null };
+    expect(s.entries[0]!.fingerprint).toBe(await sha256Hex(canonicalJson(dropped)));
+    expect(s.entries[1]!.fingerprint).toBe((await loadSnapshot(cslDocument([base]))).entries[0]!.fingerprint);
+  });
+});

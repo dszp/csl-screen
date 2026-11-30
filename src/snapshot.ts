@@ -1,4 +1,9 @@
 import { canonicalJson, sha256Hex } from './canonical.js';
+import { CslSnapshotError } from './errors.js';
+import { CslJsonStream, STREAMED_RESULTS } from './jsonStream.js';
+import { Sha256 } from './sha256.js';
+
+export { CslSnapshotError };
 
 export interface SnapshotIdentity {
   searchPerformedAt: string;
@@ -32,16 +37,6 @@ export interface Snapshot {
   entries: SlimEntry[];
 }
 
-export class CslSnapshotError extends Error {
-  constructor(
-    public kind: 'parse' | 'shape' | 'total-mismatch' | 'sharp-drop' | 'source-drop',
-    message: string,
-  ) {
-    super(message);
-    this.name = 'CslSnapshotError';
-  }
-}
-
 export interface LoadSnapshotOptions {
   /** Entry count of the snapshot being replaced; enables the sharp-drop check. */
   previousEntryCount?: number;
@@ -53,7 +48,35 @@ export interface LoadSnapshotOptions {
    * one small list, which the whole-file sharp-drop check cannot see.
    */
   previousEntriesBySource?: Record<string, number>;
+  /**
+   * Called with each raw entry, in file order, as soon as it is read and checked, with its entry key. The entry
+   * is the value the fingerprint was computed over (after the padding guard, see `MAX_ENTRY_ARRAY`). Lets a
+   * caller keep raw entries (for detail lookups) without the library holding them all. Awaited before reading on.
+   *
+   * Entries are provisional until `loadSnapshot` resolves: the whole-file checks (total, sharp-drop, source-drop,
+   * a malformed later entry) run after entries have been handed out. Buffer them and publish only after it
+   * resolves; if it rejects, discard what was received.
+   */
+  onEntry?: (entry: Record<string, unknown>, key: string) => void | Promise<void>;
 }
+
+/** A whole file, or a stream of its bytes (a `fetch` response body, a file stream). */
+export type SnapshotSource = Uint8Array | ArrayBuffer | string | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>;
+
+/**
+ * Largest array inside an entry kept as published. A longer array loses its blank rows (objects whose every value
+ * is `""` or `null`); if it is still longer, the load fails. The largest real array measured was 137 elements.
+ */
+export const MAX_ENTRY_ARRAY = 1000;
+/** Longest string accepted anywhere in the file. The longest real entry measured was about 20,000 characters. */
+export const MAX_STRING_CHARS = 1_000_000;
+/**
+ * Most one entry may hold: string characters plus 32 for every value and key, roughly its memory in bytes. The
+ * largest real entry measured about 38,000 (November 2026). Bounds memory whatever shape a malformed entry takes.
+ */
+export const MAX_ENTRY_SIZE = 2_000_000;
+/** Deepest nesting accepted. Real entries nest 4 levels below the root (results, entry, addresses, address). */
+export const MAX_DEPTH = 32;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -79,75 +102,103 @@ export async function contentHashOf(entries: readonly { key: string; fingerprint
   return sha256Hex(sorted.map((e) => `${e.key}\t${e.fingerprint}\n`).join(''));
 }
 
-export async function loadSnapshot(
-  input: Uint8Array | ArrayBuffer | string,
-  opts: LoadSnapshotOptions = {},
-): Promise<Snapshot> {
-  const bytes =
-    typeof input === 'string' ? new TextEncoder().encode(input)
-    : input instanceof Uint8Array ? input
-    : new Uint8Array(input);
-  const sha256 = await sha256Hex(bytes);
+async function* chunksOf(input: SnapshotSource): AsyncGenerator<Uint8Array> {
+  if (typeof input === 'string') yield new TextEncoder().encode(input);
+  else if (input instanceof Uint8Array) yield input;
+  else if (input instanceof ArrayBuffer) yield new Uint8Array(input);
+  else if ('getReader' in input) {
+    const reader = input.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        yield value;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  } else yield* input;
+}
 
-  let doc: unknown;
-  try {
-    doc = JSON.parse(new TextDecoder().decode(bytes));
-  } catch (e) {
-    throw new CslSnapshotError('parse', `CSL file is not valid JSON: ${(e as Error).message}`);
+/**
+ * Read a CSL file into a slim snapshot. The file is read as a stream whatever the input: one entry at a time is
+ * held as a raw object, so memory is the slim entries plus one raw entry, not the whole document.
+ */
+export async function loadSnapshot(input: SnapshotSource, opts: LoadSnapshotOptions = {}): Promise<Snapshot> {
+  const maxDrop = opts.maxDropRatio ?? 0.1;
+  // NaN or a ratio of 1 or more would silently disable the check.
+  if (!(typeof maxDrop === 'number' && maxDrop >= 0 && maxDrop < 1)) {
+    throw new TypeError(`maxDropRatio must be a number in [0, 1), got ${String(maxDrop)}`);
   }
-  if (!isObj(doc) || !Array.isArray(doc.results)) {
+  for (const [source, before] of Object.entries(opts.previousEntriesBySource ?? {})) {
+    if (typeof before !== 'number' || !Number.isFinite(before) || before < 0) {
+      throw new TypeError(`previousEntriesBySource["${source}"] must be a non-negative number, got ${JSON.stringify(before)}`);
+    }
+  }
+
+  const hash = new Sha256();
+  const decoder = new TextDecoder();
+  const reader = new CslJsonStream({ maxArray: MAX_ENTRY_ARRAY, maxString: MAX_STRING_CHARS, maxEntrySize: MAX_ENTRY_SIZE, maxDepth: MAX_DEPTH });
+  const entries: SlimEntry[] = [];
+  const seenKeys = new Set<string>();
+
+  const take = async (batch: { index: number; value: unknown }[]) => {
+    for (const { index: i, value: r } of batch) {
+      if (!isObj(r) || typeof r.id !== 'string' || typeof r.name !== 'string' || typeof r.source !== 'string') {
+        throw new CslSnapshotError('shape', `results[${i}] lacks a string id, name or source`);
+      }
+      const countries = new Set<string>();
+      const addCountry = (c: unknown) => {
+        if (typeof c === 'string' && c) countries.add(c.toUpperCase());
+      };
+      addCountry(r.country);
+      if (Array.isArray(r.addresses)) for (const a of r.addresses) if (isObj(a)) addCountry(a.country);
+      const key = `${r.source}|${r.id}`;
+      if (seenKeys.has(key)) {
+        throw new CslSnapshotError('shape', `duplicate entry key ${key} at results[${i}]`);
+      }
+      seenKeys.add(key);
+      entries.push({
+        key,
+        id: r.id,
+        name: r.name,
+        altNames: strings(r.alt_names, `results[${i}].alt_names`),
+        source: r.source,
+        type: strOrNull(r.type),
+        countries: [...countries],
+        programs: strings(r.programs, `results[${i}].programs`),
+        sourceListUrl: strOrNull(r.source_list_url),
+        fingerprint: await sha256Hex(canonicalJson(r)),
+      });
+      if (opts.onEntry) await opts.onEntry(r, key);
+    }
+  };
+
+  for await (const chunk of chunksOf(input)) {
+    hash.update(chunk);
+    await take(reader.write(decoder.decode(chunk, { stream: true })));
+  }
+  await take(reader.write(decoder.decode()));
+  const { entries: last, root: doc } = reader.end();
+  await take(last);
+  const sha256 = hash.hex();
+
+  if (!isObj(doc) || doc.results !== STREAMED_RESULTS) {
     throw new CslSnapshotError('shape', 'CSL file has no "results" array');
   }
-  const raw = doc.results;
-  if (raw.length === 0) {
+  if (entries.length === 0) {
     throw new CslSnapshotError('shape', 'CSL file has an empty "results" array');
   }
   if (typeof doc.search_performed_at !== 'string') {
     throw new CslSnapshotError('shape', 'CSL file has no "search_performed_at" string');
   }
   const searchPerformedAt = doc.search_performed_at;
-  if (typeof doc.total !== 'number' || raw.length !== doc.total) {
-    throw new CslSnapshotError('total-mismatch', `results has ${raw.length} entries but total is ${String(doc.total)}`);
+  if (typeof doc.total !== 'number' || entries.length !== doc.total) {
+    throw new CslSnapshotError('total-mismatch', `results has ${entries.length} entries but total is ${String(doc.total)}`);
   }
   const previous = opts.previousEntryCount;
-  const maxDrop = opts.maxDropRatio ?? 0.1;
-  // NaN or a ratio of 1 or more would silently disable the check.
-  if (!(typeof maxDrop === 'number' && maxDrop >= 0 && maxDrop < 1)) {
-    throw new TypeError(`maxDropRatio must be a number in [0, 1), got ${String(maxDrop)}`);
-  }
-  if (previous !== undefined && previous > 0 && raw.length < previous * (1 - maxDrop)) {
-    throw new CslSnapshotError('sharp-drop', `entry count fell from ${previous} to ${raw.length}, beyond the ${maxDrop} allowed drop`);
-  }
-
-  const entries: SlimEntry[] = [];
-  const seenKeys = new Set<string>();
-  for (const [i, r] of raw.entries()) {
-    if (!isObj(r) || typeof r.id !== 'string' || typeof r.name !== 'string' || typeof r.source !== 'string') {
-      throw new CslSnapshotError('shape', `results[${i}] lacks a string id, name or source`);
-    }
-    const countries = new Set<string>();
-    const addCountry = (c: unknown) => {
-      if (typeof c === 'string' && c) countries.add(c.toUpperCase());
-    };
-    addCountry(r.country);
-    if (Array.isArray(r.addresses)) for (const a of r.addresses) if (isObj(a)) addCountry(a.country);
-    const key = `${r.source}|${r.id}`;
-    if (seenKeys.has(key)) {
-      throw new CslSnapshotError('shape', `duplicate entry key ${key} at results[${i}]`);
-    }
-    seenKeys.add(key);
-    entries.push({
-      key,
-      id: r.id,
-      name: r.name,
-      altNames: strings(r.alt_names, `results[${i}].alt_names`),
-      source: r.source,
-      type: strOrNull(r.type),
-      countries: [...countries],
-      programs: strings(r.programs, `results[${i}].programs`),
-      sourceListUrl: strOrNull(r.source_list_url),
-      fingerprint: await sha256Hex(canonicalJson(r)),
-    });
+  if (previous !== undefined && previous > 0 && entries.length < previous * (1 - maxDrop)) {
+    throw new CslSnapshotError('sharp-drop', `entry count fell from ${previous} to ${entries.length}, beyond the ${maxDrop} allowed drop`);
   }
 
   // Null-prototype maps: a source named "constructor" or "__proto__" is an ordinary key.
@@ -157,9 +208,6 @@ export async function loadSnapshot(
   // "__proto__" an own data property. Lookups below stay on the null-prototype map.
   const entriesBySource: Record<string, number> = Object.fromEntries(Object.keys(counted).sort().map((k) => [k, counted[k]!]));
   for (const [source, before] of Object.entries(opts.previousEntriesBySource ?? {})) {
-    if (typeof before !== 'number' || !Number.isFinite(before) || before < 0) {
-      throw new TypeError(`previousEntriesBySource["${source}"] must be a non-negative number, got ${JSON.stringify(before)}`);
-    }
     const now = counted[source] ?? 0;
     if (now < before * MIN_SOURCE_RATIO) {
       throw new CslSnapshotError(

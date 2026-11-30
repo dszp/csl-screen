@@ -1,8 +1,8 @@
 export { DEFAULT_STOP_WORDS, hasUnreadableCharacters, nameTokens, normalizeName } from './normalize.js';
 export { jaroWinkler } from './jaroWinkler.js';
 export { canonicalJson, sha256Hex } from './canonical.js';
-export { loadSnapshot, contentHashOf, CslSnapshotError } from './snapshot.js';
-export type { Snapshot, SlimEntry, SnapshotIdentity, LoadSnapshotOptions } from './snapshot.js';
+export { loadSnapshot, contentHashOf, CslSnapshotError, MAX_DEPTH, MAX_ENTRY_ARRAY, MAX_ENTRY_SIZE, MAX_STRING_CHARS } from './snapshot.js';
+export type { Snapshot, SlimEntry, SnapshotIdentity, LoadSnapshotOptions, SnapshotSource } from './snapshot.js';
 export { DEFAULT_GENERIC_PARTY_TOKENS, DEFAULT_GENERIC_TOKENS, screen } from './screen.js';
 export { MATCHER_VERSION } from './model.js';
 export type { Party, MatchState, Match, Decision, PartyResult, ScreenOptions, ScreenResult } from './model.js';

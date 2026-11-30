@@ -22,12 +22,11 @@ import { fromAutotaskCompanies } from '@dszp/csl-screen/autotask';
 
 // 1. Fetch the CSL bulk JSON file. Use GET: a HEAD request returns 404.
 const res = await fetch('https://data.trade.gov/downloadable_consolidated_screening_list/v1/consolidated.json');
-if (!res.ok) throw new Error(`CSL download failed: HTTP ${res.status}`);
-const bytes = new Uint8Array(await res.arrayBuffer());
+if (!res.ok || !res.body) throw new Error(`CSL download failed: HTTP ${res.status}`);
 
-// 2. Validate it and build the snapshot. Pass last run's counts to refuse a truncated file
-//    or one that has lost a list.
-const snapshot = await loadSnapshot(bytes, {
+// 2. Validate it and build the snapshot, reading the body as it arrives. Pass last run's counts
+//    to refuse a truncated file or one that has lost a list.
+const snapshot = await loadSnapshot(res.body, {
   previousEntryCount: last?.entryCount,
   previousEntriesBySource: last?.entriesBySource,
 });
@@ -49,7 +48,11 @@ for (const r of result.parties) {
 }
 ```
 
-`loadSnapshot` throws a `CslSnapshotError` whose `kind` says why: `parse` (not JSON), `shape` (missing `results` or `search_performed_at`, a malformed entry, or `alt_names` or `programs` that is not an array of strings), `total-mismatch`, `sharp-drop` (the entry count fell more than `maxDropRatio`, default 0.1, below `previousEntryCount`) or `source-drop` (a list in `previousEntriesBySource` is missing, or has fewer than half its previous entries). The snapshot identity carries `entriesBySource`, the entry count per list, to pass as `previousEntriesBySource` next time.
+`loadSnapshot` takes the whole file (a string, `Uint8Array` or `ArrayBuffer`) or a stream of its bytes (a `ReadableStream`, such as a `fetch` body, or an async iterable). Either way it reads the file as a stream and holds one raw entry at a time, so it runs in a 128 MB Worker. Pass `onEntry(entry, key)` to receive each raw entry as it is read.
+
+An array inside an entry longer than `MAX_ENTRY_ARRAY` (1,000) loses its blank rows (objects whose every value is `""` or `null`) before the entry is fingerprinted. This guards against padding like the November 2026 entry with over a million blank addresses. Arrays at or under the limit are kept exactly as published.
+
+`loadSnapshot` throws a `CslSnapshotError` whose `kind` says why: `parse` (not JSON), `shape` (missing `results` or `search_performed_at`, a malformed entry, an array still longer than `MAX_ENTRY_ARRAY` without its blank rows, an entry larger than `MAX_ENTRY_SIZE`, nesting deeper than `MAX_DEPTH`, a string longer than `MAX_STRING_CHARS`, or `alt_names` or `programs` that is not an array of strings), `total-mismatch`, `sharp-drop` (the entry count fell more than `maxDropRatio`, default 0.1, below `previousEntryCount`) or `source-drop` (a list in `previousEntriesBySource` is missing, or has fewer than half its previous entries). The snapshot identity carries `entriesBySource`, the entry count per list, to pass as `previousEntriesBySource` next time.
 
 `partyOutcome` returns `clear`, `unscreenable`, `flagged-new`, `flagged-escalated` or `flagged-cleared`; a party is `flagged-new` while any of its matches still needs review. `toMarkdown(result, { runDate, title, expected })` writes a report. Pass `expected` (the number of parties you meant to screen) and the report starts with an `INCOMPLETE` line if the run has a different count. Pass `sourceRecords` (the number of records you were given before choosing who is in scope) and the header prints `Source records` and, when some were left out, `Excluded by scope`. Pass `preamble` (an array of strings) to print your own lines, such as where the parties and the list came from, as list items under the title. They are escaped like names.
 

@@ -7,6 +7,30 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-11-30
+
+### Changed
+
+- `loadSnapshot` reads the file as a stream, whatever the input, so memory holds the slim entries and
+  one raw entry rather than the whole document. It also accepts a `ReadableStream<Uint8Array>` (such
+  as a `fetch` response body) or an `AsyncIterable<Uint8Array>`. For a well-formed list the result is
+  identical to 0.2.2: the same `sha256`, `contentSha256` and fingerprints.
+- Padding guard. An array inside an entry longer than `MAX_ENTRY_ARRAY` (1,000) loses its blank rows
+  (objects whose every value is `""` or `null`) before the entry is fingerprinted. If it is still
+  longer, the load fails with a `shape` error.
+- Memory bounds on any input. One entry may hold at most `MAX_ENTRY_SIZE` (2,000,000: string
+  characters plus 32 per value and key; the largest real entry measures about 38,000), nesting may
+  not exceed `MAX_DEPTH` (32), and no string may exceed `MAX_STRING_CHARS` (1,000,000). Exceeding
+  one fails the load with a `shape` error rather than exhausting memory. In November 2026 the published list carried an Entity List entry with
+  1,041,896 blank addresses (79 MB, three times the rest of the list). That entry now loads with an
+  empty `addresses` array, and its fingerprint differs from 0.2.2's.
+
+### Added
+
+- `LoadSnapshotOptions.onEntry(entry, key)`: called with each checked raw entry as it is read, so a
+  caller can keep raw entries without the library holding them all.
+- Exports `MAX_ENTRY_ARRAY`, `MAX_ENTRY_SIZE`, `MAX_DEPTH`, `MAX_STRING_CHARS` and the `SnapshotSource` type.
+
 ## [0.2.2] — 2026-10-19
 
 ### Added
